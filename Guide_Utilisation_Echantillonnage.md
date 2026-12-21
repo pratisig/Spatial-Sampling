@@ -74,6 +74,10 @@ Une fois les données chargées, réglez vos paramètres dans la barre latérale
    * **Nombre fixe par village** : Sélectionne exactement la même quantité de ménages (ex : `15`) dans chaque village.
    * **Pourcentage des bâtiments** : Sélectionne une fraction constante de la population de toits de chaque village (ex : `10%`).
    * **Allocation Proportionnelle Globale (PPS)** : Vous donnez une taille d'échantillon globale pour toute l'enquête (ex : `200` ménages), et l'application la répartit automatiquement entre les villages au prorata de leur nombre total de bâtiments (les villages plus grands auront plus de points échantillonnés).
+   * **Personnalisé par grappe / village** : Vous définissez **individuellement pour chaque grappe** le nombre de ménages à échantillonner, dans un tableau éditable de la barre latérale. Le tableau affiche le nombre de bâtiments disponibles dans la grappe (`N_dispo`) et la taille requise pour votre marge d'erreur cible (`n_requis`, formule de Cochran), pré-remplis dans la colonne `n_personnalisé` que vous pouvez ajuster (`0` = grappe exclue).
+3bis. **Précision statistique visée** (juste au-dessus de la méthode) :
+   * **Proportion anticipée p** : la proportion que vous prévoyez d'observer (ex : couverture vaccinale attendue). `50 %` (par défaut) est le cas le plus défavorable et donne la marge d'erreur la plus prudente.
+   * **Niveau de confiance** (90 / 95 / 99 %) et **marge d'erreur cible** (ex : `10 %`) : la précision souhaitée pour vos estimations. Ces réglages alimentent le calcul du `n_requis` par grappe et les graphiques de qualité affichés sous la carte après le tirage.
 4. **Relâcher la contrainte de distance si nécessaire** :
    * **Laissez cette case cochée**. Si un village est très dense ou compte peu de bâtiments, il peut être géométriquement impossible de trouver le nombre requis de ménages espacés de la distance demandée. Ce mode permet à l'outil de réduire progressivement et automatiquement l'espacement requis par paliers de 15% pour ce village spécifique afin d'atteindre votre cible d'échantillon, tout en conservant le maximum d'écart possible.
 
@@ -95,6 +99,14 @@ En haut de l'écran s'affiche un tableau de bord récapitulant :
 La carte Leaflet à droite est votre outil principal de contrôle qualité :
 * **Changement de fond de carte (Crucial)** : Cliquez sur l'icône de couches en haut à droite de la carte et sélectionnez **`Image Satellite (Esri Sat)`**. Zoomer sur vos points d'échantillon (repères rouges) : l'imagerie haute résolution vous permet de valider visuellement si chaque point tombe bien sur le toit d'une vraie habitation.
 * **Affichage des couches** : Vous pouvez cocher/décocher les polygones d'influence des villages (en couleur) ou l'ensemble des bâtiments d'origine (grappes grises) pour vérifier la cohérence du tirage.
+
+### Qualité Statistique de l'Échantillon (graphiques sous la carte)
+Sous la carte, la section **📈 Qualité statistique de l'échantillon** résume la fiabilité du tirage :
+* **Marge d'erreur attendue par grappe** : barre rouge = grappe au-dessus de votre marge cible (il faut y échantillonner davantage — voir le `n_requis` indiqué, applicable via la méthode « Personnalisé par grappe »). La marge est calculée pour la proportion anticipée p, avec correction pour population finie *(avant l'enquête, la proportion réellement observée n'est pas encore connue : il s'agit de la précision attendue)*.
+* **Taille cible vs obtenue** et **fraction d'échantillonnage (n/N)** par grappe.
+* **Distances au plus proche voisin** entre points échantillonnés : moyenne ± **écart-type** — un écart-type élevé signale une couverture spatiale irrégulière.
+* **Écart-type et CV des tailles de grappes** : un CV élevé signale des grappes très inégalement échantillonnées.
+* Un **tableau détaillé par grappe** (N, n, fraction, marge d'erreur, n requis, distances) est téléchargeable en CSV ; il est aussi inclus dans le classeur Excel (feuille `Qualite_echantillon`), dans `statistiques_qualite.csv` et dans le rapport HTML.
 
 ---
 

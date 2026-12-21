@@ -29,6 +29,11 @@ from folium.plugins import MarkerCluster
 import offline_folium
 offline_folium.patch_folium_offline()
 
+# Statistiques de qualité d'échantillonnage (marge d'erreur, taille requise,
+# écart-types inter-grappes, distances au plus proche voisin) — module pur
+# sans dépendance Streamlit/GeoPandas, testé par test_sampling_stats.py.
+import sampling_stats as sstats
+
 # Set Page Config
 st.set_page_config(
     page_title="🌍 Échantillonnage Spatial des Ménages / Spatial Sampling",
@@ -63,8 +68,24 @@ TRANSLATIONS = {
         'fixed_method': "Nombre fixe de ménages par village",
         'percent_method': "Pourcentage de bâtiments par village",
         'total_method': "Allocation d'un échantillon total (proportionnel au nombre de bâtiments)",
+        'custom_method': "Personnalisé : taille propre à chaque grappe / village",
         'sample_val_lbl': "Valeur de l'échantillon",
         'sample_val_help': "Nombre de ménages à sélectionner, pourcentage, ou taille globale de l'échantillon.",
+        'stats_subheader': "📐 Précision statistique visée (dimensionnement)",
+        'p_anticipated_lbl': "Proportion anticipée p (%) — 50 % = cas le plus défavorable",
+        'p_anticipated_help': "Proportion que vous prévoyez d'observer (ex : couverture vaccinale attendue). 50 % maximise la variance et donc la marge d'erreur : c'est le choix prudent par défaut.",
+        'confidence_lbl': "Niveau de confiance",
+        'margin_target_lbl': "Marge d'erreur cible (%)",
+        'margin_target_help': "Précision souhaitée pour l'estimation d'une proportion. Sert à calculer la taille d'échantillon requise par grappe (formule de Cochran, correction pour population finie).",
+        'custom_default_lbl': "Taille par défaut proposée pour chaque grappe",
+        'custom_table_help': "Tableau personnalisé par grappe : modifiez la colonne « n_personnalisé » (0 = grappe exclue). « N_dispo » = bâtiments détectés dans la grappe ; « n_requis » = taille nécessaire pour atteindre la marge cible ci-dessus.",
+        'quality_hdr': "📈 Qualité statistique de l'échantillon",
+        'quality_note_title': "🧮 Comment lire ces indicateurs ?",
+        'metric_me_global': "Marge d'erreur globale*",
+        'metric_std_sizes': "Écart-type des tailles de grappes",
+        'metric_fraction': "Fraction globale échantillonnée",
+        'metric_nn': "Écart-type des distances entre points",
+        'metric_precision_ok': "Grappes dans la marge cible",
         'relax_lbl': "Relâcher la contrainte de distance si nécessaire",
         'relax_help': "Si activé, l'algorithme réduira progressivement la distance minimale si le nombre cible de ménages ne peut pas être atteint dans un village.",
         'run_btn': "🚀 Lancer l'Échantillonnage Spatial",
@@ -144,8 +165,24 @@ Il est conçu spécifiquement pour les enquêtes de couverture vaccinale, les é
         'fixed_method': "Fixed number of households per village",
         'percent_method': "Percentage of buildings in each village",
         'total_method': "Proportional allocation of a total sample size (based on building count)",
+        'custom_method': "Custom: specific size for each cluster / village",
         'sample_val_lbl': "Sample Value",
         'sample_val_help': "Number of households to select, percentage, or overall target sample size.",
+        'stats_subheader': "📐 Target statistical precision (sizing)",
+        'p_anticipated_lbl': "Anticipated proportion p (%) — 50% = worst case",
+        'p_anticipated_help': "Proportion you expect to observe (e.g. expected vaccination coverage). 50% maximizes variance and thus the margin of error: the safe default.",
+        'confidence_lbl': "Confidence level",
+        'margin_target_lbl': "Target margin of error (%)",
+        'margin_target_help': "Desired precision for estimating a proportion. Used to compute the required sample size per cluster (Cochran's formula, finite population correction).",
+        'custom_default_lbl': "Default size proposed for each cluster",
+        'custom_table_help': "Per-cluster custom table: edit the “n_custom” column (0 = cluster excluded). “N_avail” = buildings found in the cluster; “n_required” = size needed to meet the target margin above.",
+        'quality_hdr': "📈 Statistical quality of the sample",
+        'quality_note_title': "🧮 How to read these indicators?",
+        'metric_me_global': "Overall margin of error*",
+        'metric_std_sizes': "Std. dev. of cluster sizes",
+        'metric_fraction': "Overall sampling fraction",
+        'metric_nn': "Std. dev. of distances between points",
+        'metric_precision_ok': "Clusters within target margin",
         'relax_lbl': "Relax distance constraint if necessary",
         'relax_help': "If enabled, the algorithm will progressively reduce the minimum distance if the target sample size cannot be met in a village.",
         'run_btn': "🚀 Run Spatial Sampling",
@@ -407,6 +444,13 @@ def sample_village_buildings(group_df, sample_size, min_dist_m, name_field, rela
     points = list(group_df.geometry)
     v_name = group_df[name_field].iloc[0]
     
+    # Cas grappe exclue (taille personnalisée n = 0) : aucun point sélectionné
+    if sample_size is None or int(sample_size) <= 0:
+        res = group_df.iloc[0:0].copy()
+        res['actual_dist_constraint'] = pd.Series(dtype=float)
+        res['sampling_status'] = pd.Series(dtype=str)
+        return res
+
     # If building count is less than or equal to requested sample size, select all buildings
     if len(points) <= sample_size:
         res = group_df.copy()
@@ -460,6 +504,69 @@ def sample_village_buildings(group_df, sample_size, min_dist_m, name_field, rela
         selected_df['sampling_status'] = 'Partial Sample (Insufficient points with spacing)'
         
     return selected_df
+
+
+def compute_building_counts_preview(villages_gdf, buildings_gdf, search_radius_m, name_field):
+    """
+    Compte les bâtiments par grappe AVANT le tirage (mêmes catchments et
+    même jointure spatiale que l'étape d'échantillonnage).
+
+    Sert au tableau de planification « personnalisé par grappe » : connaître
+    N (bâtiments disponibles) pour fixer un n réaliste <= N, et calculer le
+    n requis pour la marge d'erreur cible. Retourne {} en cas d'échec
+    (l'interface bascule alors sur des tailles absolues sans référence N).
+    """
+    try:
+        utm_epsg = get_utm_epsg(villages_gdf)
+        catchments_utm = create_catchment_polygons(
+            villages_gdf, search_radius_m, name_field, utm_epsg)
+        buildings_utm = buildings_gdf.to_crs(epsg=utm_epsg)
+
+        tmp_vil_name = "_vil_name_join_tmp"
+        buildings_for_join = buildings_utm.copy()
+        if name_field in buildings_for_join.columns:
+            buildings_for_join = buildings_for_join.rename(
+                columns={name_field: "_bld_" + str(name_field)})
+        catchments_for_join = catchments_utm[[name_field, 'geometry']].rename(
+            columns={name_field: tmp_vil_name})
+        joined = gpd.sjoin(buildings_for_join, catchments_for_join,
+                           how="inner", predicate="intersects")
+        if tmp_vil_name in joined.columns:
+            if name_field in joined.columns:
+                joined = joined.drop(columns=[name_field])
+            joined = joined.rename(columns={tmp_vil_name: name_field})
+        if 'index_right' in joined.columns:
+            joined = joined.drop(columns='index_right')
+
+        counts = joined.groupby(name_field).size().to_dict()
+        # Toutes les grappes présentes, même sans bâtiment (N = 0)
+        result = {str(v): 0 for v in catchments_utm[name_field].unique()}
+        for v, c in counts.items():
+            result[str(v)] = int(c)
+        return result
+    except Exception:
+        return {}
+
+
+def get_cached_building_counts(villages_gdf, buildings_gdf, name_field, search_radius_m):
+    """
+    Version cachée (session Streamlit) du comptage pré-tirage : les
+    catchments + la jointure spatiale ne sont recalculés que si les données
+    ou le rayon/polygones changent.
+    """
+    try:
+        vill_names_key = tuple(str(v) for v in villages_gdf[name_field].tolist())
+    except Exception:
+        vill_names_key = (str(len(villages_gdf)),)
+    cache_key = (vill_names_key, int(len(buildings_gdf)),
+                 float(search_radius_m), str(name_field))
+    cached = st.session_state.get('preview_counts_cache')
+    if cached is not None and cached.get('key') == cache_key:
+        return cached['counts']
+    counts = compute_building_counts_preview(
+        villages_gdf, buildings_gdf, search_radius_m, name_field)
+    st.session_state['preview_counts_cache'] = {'key': cache_key, 'counts': counts}
+    return counts
 
 
 # --- FILE FORMAT GENERATORS ---
@@ -570,7 +677,9 @@ def save_kml_by_village(gdf_wgs84, name_field, output_folder):
     return generated_files
 
 
-def generate_html_report(summary_stats, village_details, lang):
+def generate_html_report(summary_stats, village_details, lang,
+                         quality_per_cluster=None, quality_global=None,
+                         stats_params=None):
     """
     Generates a beautifully designed HTML summary report that is printer-friendly (PDF ready).
     """
@@ -636,6 +745,89 @@ def generate_html_report(summary_stats, village_details, lang):
             <li>This enables office-based validation of whether the selected point lands on a real building and assesses physical accessibility.</li>
         </ol>
         """
+
+    # --- Section qualité statistique (optionnelle) ---------------------------
+    quality_section_html = ""
+    if quality_per_cluster is not None and quality_global is not None:
+        import html as _html
+        sp = stats_params or {}
+        p_txt = sp.get('p_anticipated_pct', 50)
+        conf_txt = sp.get('confidence_pct', 95)
+        margin_txt = sp.get('target_margin_pct', 10)
+        if lang == 'fr':
+            q_title = "Qualité Statistique de l'Échantillon"
+            q_intro = (
+                f"Marge d'erreur attendue pour l'estimation d'une proportion "
+                f"anticipée p = {_html.escape(str(p_txt))} % (IC à {conf_txt} %, "
+                f"correction pour population finie). Marge cible : {margin_txt} %. "
+                f"n requis = taille nécessaire par grappe pour atteindre cette marge "
+                f"(formule de Cochran). L'écart-type entre grappes mesure "
+                f"l'hétérogénéité des tailles d'échantillon."
+            )
+            q_headers = ["Grappe", "N dispo", "n cible", "n obtenu", "Fraction %",
+                         "ME %", "n requis", "Marge cible", "Dist. NN moy. (m)"]
+            q_ok, q_ko = "✅ Atteinte", "⚠️ Dépassée"
+            q_nn_title = "Couverture spatiale (distances au plus proche voisin)"
+        else:
+            q_title = "Statistical Quality of the Sample"
+            q_intro = (
+                f"Expected margin of error for estimating an anticipated proportion "
+                f"p = {_html.escape(str(p_txt))}% ({conf_txt}% CI, finite population "
+                f"correction). Target margin: {margin_txt}%. n required = size needed "
+                f"per cluster to meet this margin (Cochran's formula). The "
+                f"between-cluster standard deviation measures sample-size heterogeneity."
+            )
+            q_headers = ["Cluster", "N avail.", "n target", "n achieved", "Fraction %",
+                         "ME %", "n required", "Target margin", "NN dist. mean (m)"]
+            q_ok, q_ko = "✅ Met", "⚠️ Exceeded"
+            q_nn_title = "Spatial coverage (nearest-neighbour distances)"
+
+        def _fmt_cell(v, dec=1):
+            if v is None or (isinstance(v, float) and pd.isna(v)):
+                return "—"
+            return f"{float(v):.{dec}f}".replace(".", ",")
+
+        q_rows_html = ""
+        for _, row in quality_per_cluster.iterrows():
+            ok_txt = q_ok if row.get('marge_cible_ok') else q_ko
+            q_rows_html += f"""
+        <tr>
+            <td><strong>{_html.escape(str(row['Village']))}</strong></td>
+            <td>{int(row['N_dispo'])}</td>
+            <td>{int(row['n_cible'])}</td>
+            <td>{int(row['n_obtenu'])}</td>
+            <td>{_fmt_cell(row['fraction_%'])}</td>
+            <td><strong>{_fmt_cell(row['ME_%'])}</strong></td>
+            <td>{int(row['n_requis']) if pd.notna(row['n_requis']) else '—'}</td>
+            <td>{ok_txt}</td>
+            <td>{_fmt_cell(row['NN_moy_m'], 0)} ± {_fmt_cell(row['NN_ecarttype_m'], 0)}</td>
+        </tr>
+        """
+
+        nn_mean = quality_global.get('NN_moy_m')
+        nn_std = quality_global.get('NN_ecarttype_m')
+        nn_txt = ""
+        if nn_mean is not None and pd.notna(nn_mean):
+            nn_txt = (f"<p><em>{q_nn_title} : {_fmt_cell(nn_mean, 1)} m ± "
+                      f"{_fmt_cell(nn_std, 1)} m (écart-type).</em></p>")
+        quality_section_html = f"""
+        <div class="section-title">{q_title}</div>
+        <div class="methodology-box">{q_intro}</div>
+        {nn_txt}
+        <table>
+            <thead>
+                <tr>
+                    <th>{q_headers[0]}</th><th>{q_headers[1]}</th><th>{q_headers[2]}</th>
+                    <th>{q_headers[3]}</th><th>{q_headers[4]}</th><th>{q_headers[5]}</th>
+                    <th>{q_headers[6]}</th><th>{q_headers[7]}</th><th>{q_headers[8]}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {q_rows_html}
+            </tbody>
+        </table>
+        """
+    # --- Fin section qualité --------------------------------------------------
 
     # Generate table rows
     table_rows_html = ""
@@ -827,6 +1019,8 @@ def generate_html_report(summary_stats, village_details, lang):
             </div>
         </div>
 
+        {quality_section_html}
+
         <div class="section-title">{details_title}</div>
         <table>
             <thead>
@@ -863,7 +1057,8 @@ def generate_html_report(summary_stats, village_details, lang):
     return html_content
 
 
-def create_results_zip(export_gdf, name_field, output_folder, summary_stats, village_details, lang):
+def create_results_zip(export_gdf, name_field, output_folder, summary_stats, village_details, lang,
+                       quality_per_cluster=None, quality_global=None, stats_params=None):
     """
     Packs all outputs (Shapefile, GeoJSON, GPX exports, KML exports, Excel table, HTML report) into a single ZIP file in memory.
     """
@@ -898,15 +1093,28 @@ def create_results_zip(export_gdf, name_field, output_folder, summary_stats, vil
         for fname, fpath in kml_files:
             zip_file.write(fpath, f"kml_exports/{fname}")
             
-        # 5. Excel Coordinate List
+        # 5. Excel Coordinate List (+ feuille qualité statistique si disponible)
         excel_df = pd.DataFrame(export_gdf.drop(columns='geometry'))
         excel_buffer = io.BytesIO()
         with pd.ExcelWriter(excel_buffer, engine='openpyxl') as writer:
             excel_df.to_excel(writer, index=False, sheet_name="Echantillon")
+            if quality_per_cluster is not None and not quality_per_cluster.empty:
+                quality_per_cluster.to_excel(
+                    writer, index=False, sheet_name="Qualite_echantillon")
         zip_file.writestr("coordonnees_echantillon.xlsx", excel_buffer.getvalue())
-        
+
+        # 5bis. Statistiques de qualité par grappe (CSV)
+        if quality_per_cluster is not None and not quality_per_cluster.empty:
+            csv_content = quality_per_cluster.to_csv(
+                index=False, sep=";",
+                decimal="," if lang == 'fr' else ".").encode("utf-8-sig")
+            zip_file.writestr("statistiques_qualite.csv", csv_content)
+
         # 6. HTML Summary Report
-        html_report_content = generate_html_report(summary_stats, village_details, lang)
+        html_report_content = generate_html_report(
+            summary_stats, village_details, lang,
+            quality_per_cluster=quality_per_cluster,
+            quality_global=quality_global, stats_params=stats_params)
         zip_file.writestr("rapport_echantillonnage.html", html_report_content)
         
     return zip_buffer.getvalue()
@@ -1072,18 +1280,145 @@ def main():
             help=texts['dist_help']
         )
         
+        # --- Paramètres de précision statistique (dimensionnement) -----------
+        # Ils servent à calculer, pour chaque grappe, la marge d'erreur
+        # attendue et la taille requise (Cochran + population finie), et à
+        # pré-remplir le tableau personnalisé par grappe. Ils s'affichent
+        # aussi dans la section qualité sous la carte des résultats.
+        st.sidebar.subheader(texts['stats_subheader'])
+        p_anticipated_pct = st.sidebar.slider(
+            texts['p_anticipated_lbl'],
+            min_value=5, max_value=50, value=50, step=5,
+            help=texts['p_anticipated_help']
+        )
+        confidence_pct = st.sidebar.selectbox(
+            texts['confidence_lbl'],
+            options=[90, 95, 99], index=1
+        )
+        target_margin_pct = st.sidebar.slider(
+            texts['margin_target_lbl'],
+            min_value=2, max_value=25, value=10, step=1,
+            help=texts['margin_target_help']
+        )
+        stats_params = {
+            'p_anticipated_pct': p_anticipated_pct,
+            'confidence_pct': confidence_pct,
+            'target_margin_pct': target_margin_pct,
+            'p_anticipated': p_anticipated_pct / 100.0,
+            'confidence': confidence_pct / 100.0,
+            'target_margin': target_margin_pct / 100.0,
+        }
+
         sampling_method = st.sidebar.selectbox(
             texts['method_lbl'],
-            options=[texts['fixed_method'], texts['percent_method'], texts['total_method']]
+            options=[texts['fixed_method'], texts['percent_method'],
+                     texts['total_method'], texts['custom_method']]
         )
-        
+
         # Configure sample value input based on selected method
+        custom_targets = {}
+        custom_default_n = 15
         if sampling_method == texts['fixed_method']:
             sample_val = st.sidebar.number_input(texts['sample_val_lbl'], min_value=1, max_value=500, value=15, step=1)
         elif sampling_method == texts['percent_method']:
             sample_val = st.sidebar.slider(texts['sample_val_lbl'] + " (%)", min_value=1, max_value=100, value=10, step=1)
-        else:
+        elif sampling_method == texts['total_method']:
             sample_val = st.sidebar.number_input(texts['sample_val_lbl'] + " (Total Global)", min_value=10, max_value=10000, value=100, step=10)
+        else:
+            # --- Méthode personnalisée : une taille propre à chaque grappe ---
+            sample_val = None
+            custom_default_n = st.sidebar.number_input(
+                texts['custom_default_lbl'],
+                min_value=1, max_value=10000, value=15, step=1,
+                help=texts['custom_table_help']
+            )
+            # Effectifs disponibles N par grappe (calculés avant tirage, cachés)
+            with st.sidebar.spinner("Comptage des bâtiments par grappe..."):
+                preview_counts = get_cached_building_counts(
+                    villages_df, buildings_df, name_field, search_radius_m)
+            st.sidebar.caption(texts['custom_table_help'])
+
+            village_names_custom = [str(v) for v in villages_df[name_field].tolist()]
+            rows_custom = []
+            for v_name_c in village_names_custom:
+                n_disp_c = preview_counts.get(v_name_c)
+                if n_disp_c is not None and n_disp_c > 0:
+                    n_req_c = sstats.required_sample_size(
+                        n_disp_c, p=stats_params['p_anticipated'],
+                        margin=stats_params['target_margin'],
+                        confidence=stats_params['confidence'])
+                else:
+                    n_req_c = int(custom_default_n)
+                    n_disp_c = 0 if n_disp_c is None else int(n_disp_c)
+                rows_custom.append({
+                    'Village': v_name_c,
+                    'N_dispo': int(n_disp_c),
+                    'n_requis (marge cible)': int(n_req_c),
+                    # Pré-rempli avec le n requis (dimensionnement Cochran) ;
+                    # valeur par défaut seulement si N inconnu/nul.
+                    'n_personnalisé': int(n_req_c) if n_disp_c > 0 else int(custom_default_n),
+                })
+            custom_df_init = pd.DataFrame(rows_custom)
+
+            # Réinitialiser le tableau éditable uniquement si la liste des
+            # grappes ou leurs effectifs N changent (pas à chaque rerun,
+            # pour ne pas écraser les saisies de l'utilisateur).
+            custom_sig = (tuple(village_names_custom),
+                          tuple(custom_df_init['N_dispo'].tolist()))
+            if st.session_state.get('custom_targets_sig') != custom_sig:
+                st.session_state['custom_targets_sig'] = custom_sig
+                st.session_state['custom_targets_editor'] = custom_df_init
+                st.session_state['custom_stats_sig'] = None  # forcer le calcul n_requis
+            # Si p / marge / confiance changent : recalculer la colonne
+            # « n_requis » sans toucher aux saisies « n_personnalisé ».
+            stats_sig = (stats_params['p_anticipated_pct'],
+                         stats_params['target_margin_pct'],
+                         stats_params['confidence_pct'])
+            if st.session_state.get('custom_stats_sig') != stats_sig:
+                st.session_state['custom_stats_sig'] = stats_sig
+                stored_custom = st.session_state.get('custom_targets_editor')
+                if stored_custom is not None and len(stored_custom) == len(custom_df_init):
+                    stored_custom = stored_custom.copy()
+                    stored_custom['n_requis (marge cible)'] = \
+                        custom_df_init['n_requis (marge cible)'].to_numpy()
+                    st.session_state['custom_targets_editor'] = stored_custom
+            # Pas de key= sur le data_editor (son état widget est en lecture
+            # seule) : les saisies sont conservées via le tampon
+            # 'custom_targets_editor' réinjecté à chaque rerun.
+            edited_custom = st.sidebar.data_editor(
+                st.session_state.get('custom_targets_editor', custom_df_init),
+                num_rows='fixed',
+                hide_index=True,
+                disabled=['Village', 'N_dispo', 'n_requis (marge cible)'],
+                column_config={
+                    'Village': st.column_config.TextColumn("Grappe / Village"),
+                    'N_dispo': st.column_config.NumberColumn(
+                        "N_dispo", help="Bâtiments détectés dans la grappe", format="%d"),
+                    'n_requis (marge cible)': st.column_config.NumberColumn(
+                        "n_requis", help="Taille requise pour la marge cible (Cochran)",
+                        format="%d"),
+                    'n_personnalisé': st.column_config.NumberColumn(
+                        "n_personnalisé", help="Taille choisie pour cette grappe (0 = exclue)",
+                        min_value=0, step=1, format="%d"),
+                },
+                use_container_width=True,
+            )
+            # Le data_editor écrit son état sous sa propre clé : on synchronise
+            # le tampon d'édition pour conserver les saisies entre les reruns.
+            st.session_state['custom_targets_editor'] = edited_custom
+            oversized = []
+            for _, r_c in edited_custom.iterrows():
+                v_key = str(r_c['Village'])
+                n_choice = int(r_c['n_personnalisé']) if pd.notna(r_c['n_personnalisé']) else 0
+                n_choice = max(0, n_choice)
+                custom_targets[v_key] = n_choice
+                n_disp_c = int(r_c['N_dispo']) if pd.notna(r_c['N_dispo']) else 0
+                if n_disp_c > 0 and n_choice > n_disp_c:
+                    oversized.append(f"{v_key} (demandé {n_choice} > dispo {n_disp_c})")
+            if oversized:
+                st.sidebar.warning(
+                    "⚠️ Tailles supérieures aux bâtiments disponibles, "
+                    "plafonnées au tirage : " + ", ".join(oversized))
             
         relax_constraint = st.sidebar.checkbox(
             texts['relax_lbl'],
@@ -1208,6 +1543,13 @@ def main():
                         for v in all_villages:
                             n_bld = building_counts.get(v, 0)
                             village_targets[v] = max(1, int(round(n_bld * sample_val / 100.0)))
+                    elif sampling_method == texts['custom_method']:
+                        # Taille propre à chaque grappe (tableau personnalisé).
+                        # 0 = grappe exclue du tirage ; toute valeur > N sera
+                        # plafonnée à N par l'algorithme (tous les bâtiments).
+                        for v in all_villages:
+                            village_targets[v] = int(custom_targets.get(
+                                str(v), custom_default_n))
                     else: # Proportional Allocation
                         total_buildings_in_catchments = sum(building_counts.values())
                         if total_buildings_in_catchments > 0:
@@ -1224,7 +1566,8 @@ def main():
                     village_sampling_details = []
                     
                     for v_name, group in bld_with_village_utm.groupby(name_field):
-                        target_size = village_targets.get(v_name, 10)
+                        target_size = village_targets.get(
+                            v_name, village_targets.get(str(v_name), 10))
                         n_avail = len(group)
                         
                         sampled_group = sample_village_buildings(
@@ -1242,7 +1585,8 @@ def main():
                             n_sampled = len(sampled_group)
                         else:
                             final_dist = 0.0
-                            status = 'No Buildings Sampled'
+                            status = ('Excluded (custom n=0)' if int(target_size) <= 0
+                                      else 'No Buildings Sampled')
                             n_sampled = 0
                             
                         village_sampling_details.append({
@@ -1337,7 +1681,28 @@ def main():
             
             # Calc actual average spacing
             avg_spacing = export_gdf['dist_m'].mean() if 'dist_m' in export_gdf.columns else min_dist_m
-            
+
+            # --- Qualité statistique de l'échantillon -------------------------
+            # Calculée à chaque affichage (donc mise à jour après un
+            # repositionnement manuel de point) à partir des derniers
+            # paramètres de précision de la barre latérale.
+            coords_by_village = {}
+            try:
+                export_utm_nn = export_gdf.to_crs(epsg=results.get('utm_epsg', 32628))
+                for vil_nn, grp_nn in export_utm_nn.groupby('vil_name'):
+                    coords_by_village[str(vil_nn)] = np.column_stack([
+                        grp_nn.geometry.x.to_numpy(dtype=float),
+                        grp_nn.geometry.y.to_numpy(dtype=float),
+                    ])
+            except Exception:
+                coords_by_village = {}
+            quality_per_cluster, quality_global, nn_values = sstats.compute_quality_stats(
+                vil_details_df, coords_by_village,
+                p_anticipated=stats_params['p_anticipated'],
+                confidence=stats_params['confidence'],
+                target_margin=stats_params['target_margin'],
+            )
+
             # Write files to LOCAL directory (as requested)
             os.makedirs(output_folder_path, exist_ok=True)
             
@@ -1361,10 +1726,21 @@ def main():
             save_gpx_by_village(export_gdf, 'vil_name', output_folder_path)
             save_kml_by_village(export_gdf, 'vil_name', output_folder_path)
             
-            # Save Excel List
+            # Save Excel List (+ feuille qualité statistique)
             excel_path = os.path.join(output_folder_path, "coordonnees_echantillon.xlsx")
             excel_df = pd.DataFrame(export_gdf.drop(columns='geometry'))
-            excel_df.to_excel(excel_path, index=False, engine='openpyxl')
+            with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
+                excel_df.to_excel(writer, index=False, sheet_name="Echantillon")
+                if not quality_per_cluster.empty:
+                    quality_per_cluster.to_excel(
+                        writer, index=False, sheet_name="Qualite_echantillon")
+
+            # Save quality statistics CSV (par grappe)
+            if not quality_per_cluster.empty:
+                quality_per_cluster.to_csv(
+                    os.path.join(output_folder_path, "statistiques_qualite.csv"),
+                    index=False, sep=";", encoding="utf-8-sig",
+                    decimal="," if lang == 'fr' else ".")
             
             # Save HTML Report
             summary_stats = {
@@ -1383,7 +1759,10 @@ def main():
                 'table_header_dist': texts['table_dist'],
                 'table_header_status': texts['table_status']
             }
-            html_content = generate_html_report(summary_stats, vil_details_df, lang)
+            html_content = generate_html_report(
+                summary_stats, vil_details_df, lang,
+                quality_per_cluster=quality_per_cluster,
+                quality_global=quality_global, stats_params=stats_params)
             report_path = os.path.join(output_folder_path, "rapport_echantillonnage.html")
             with open(report_path, 'w', encoding='utf-8') as f:
                 f.write(html_content)
@@ -1427,7 +1806,10 @@ def main():
                     output_folder_path,
                     summary_stats,
                     vil_details_df,
-                    lang
+                    lang,
+                    quality_per_cluster=quality_per_cluster,
+                    quality_global=quality_global,
+                    stats_params=stats_params
                 )
                 st.download_button(
                     label=f"📥 {texts['download_btn']}",
@@ -1626,6 +2008,192 @@ def main():
                                 st.toast(f"🎯 Position cible définie pour `{st.session_state.get('selected_pt_id')}` !", icon="🎯")
                                 st.rerun()
             
+            # =================================================================
+            # QUALITÉ STATISTIQUE DE L'ÉCHANTILLON (graphiques sous la carte)
+            # =================================================================
+            st.write("---")
+            st.subheader(texts['quality_hdr'])
+            _lbl_p = 'Proportion anticipée' if lang == 'fr' else 'Anticipated proportion'
+            _lbl_conf = 'Niveau de confiance' if lang == 'fr' else 'Confidence level'
+            _lbl_margin = "Marge d'erreur cible" if lang == 'fr' else 'Target margin of error'
+            st.caption(
+                f"{_lbl_p} p = {stats_params['p_anticipated_pct']} % · "
+                f"{_lbl_conf} {stats_params['confidence_pct']} % · "
+                f"{_lbl_margin} = {stats_params['target_margin_pct']} %"
+            )
+
+            def _fmt_stat(val, dec=1, suffix=" %"):
+                if val is None or (isinstance(val, float) and pd.isna(val)):
+                    return "—"
+                txt = f"{float(val):.{dec}f}"
+                if lang == 'fr':
+                    txt = txt.replace(".", ",")
+                return txt + suffix
+
+            qg = quality_global or {}
+            qm1, qm2, qm3, qm4, qm5 = st.columns(5)
+            with qm1:
+                st.metric(
+                    f"{texts['metric_me_global']} ({stats_params['confidence_pct']} %)",
+                    _fmt_stat(qg.get('ME_globale_%')),
+                    delta=(f"n {'requis' if lang=='fr' else 'required'} : "
+                           f"{qg.get('n_requis_total', '—')}"))
+            with qm2:
+                st.metric(texts['metric_fraction'],
+                          _fmt_stat(qg.get('fraction_globale_%')))
+            with qm3:
+                st.metric(texts['metric_std_sizes'],
+                          _fmt_stat(qg.get('taille_ecarttype'), dec=1, suffix=""),
+                          delta=f"CV : {_fmt_stat(qg.get('taille_CV_%'))}")
+            with qm4:
+                st.metric(texts['metric_nn'],
+                          _fmt_stat(qg.get('NN_ecarttype_m'), dec=1, suffix=" m"),
+                          delta=f"{'Moy.' if lang=='fr' else 'Mean'} : "
+                                f"{_fmt_stat(qg.get('NN_moy_m'), dec=1, suffix=' m')}")
+            with qm5:
+                st.metric(texts['metric_precision_ok'],
+                          _fmt_stat(qg.get('pct_marge_cible_ok')))
+
+            # Alerte : grappes dont la marge attendue dépasse la cible
+            if not quality_per_cluster.empty:
+                hors_cible = quality_per_cluster[
+                    (quality_per_cluster['N_dispo'] > 0)
+                    & (~quality_per_cluster['marge_cible_ok'].fillna(False))
+                    & (quality_per_cluster['ME_%'].notna())
+                ]
+                if not hors_cible.empty:
+                    noms_hc = ", ".join(
+                        f"{row_q['Village']} (ME {_fmt_stat(row_q['ME_%'])}, "
+                        f"n {'requis' if lang=='fr' else 'required'} "
+                        f"{int(row_q['n_requis'])})"
+                        for _, row_q in hors_cible.iterrows())
+                    st.warning(
+                        ("⚠️ Grappes au-dessus de la marge cible "
+                         f"({stats_params['target_margin_pct']} %) — augmenter leur "
+                         "taille (méthode « Personnalisé par grappe ») : "
+                         if lang == 'fr' else
+                         f"⚠️ Clusters above the target margin "
+                         f"({stats_params['target_margin_pct']}%) — increase their "
+                         "size (\"Custom per cluster\" method): ") + noms_hc)
+                else:
+                    st.success(
+                        "✅ Toutes les grappes respectent la marge d'erreur cible "
+                        f"({stats_params['target_margin_pct']} %)." if lang == 'fr' else
+                        f"✅ All clusters meet the target margin of error "
+                        f"({stats_params['target_margin_pct']}%).")
+
+            with st.expander(texts['quality_note_title'], expanded=False):
+                if lang == 'fr':
+                    st.markdown(f"""
+**Marge d'erreur attendue (par grappe)** — avant l'enquête, on ne connaît pas encore
+la proportion qui sera observée sur le terrain. On calcule donc la précision qu'aurait
+l'estimation d'une proportion anticipée **p = {stats_params['p_anticipated_pct']} %**
+(50 % = pire cas, variance maximale) : `ME = z · √( p(1−p)/n · (N−n)/(N−1) )`,
+avec correction pour population finie. Barre **rouge** sur le graphique = grappe
+au-dessus de la marge cible ({stats_params['target_margin_pct']} %) : il faut y
+échantillonner davantage de ménages (méthode « Personnalisé par grappe »).
+
+**Taille requise (n requis)** — formule de Cochran : `n₀ = z²·p(1−p)/e²`, corrigée par
+`n = n₀ / (1 + (n₀−1)/N)`. C'est le minimum pour atteindre la marge cible dans la grappe.
+
+**Écart-type des tailles de grappes** — dispersion des `n` entre grappes (et son CV) :
+un écart-type/CV élevé signale des grappes très inégalement échantillonnées
+(pondérations très différentes lors de l'analyse).
+
+**Distances au plus proche voisin (NN)** — pour chaque point échantillonné, distance
+au point échantillonné le plus proche dans la même grappe : moyenne ± écart-type
+donnent la régularité de la couverture spatiale (graphe de droite en bas). Un
+écart-type élevé = couverture très irrégulière (zones denses / zones vides).
+
+*\* La « marge globale » traite l'ensemble comme un tirage aléatoire simple sur le
+total : c'est un ordre de grandeur. Après la collecte, recalculez l'erreur standard
+avec la proportion réellement observée et l'effet de plan (DEFF, corrélation
+intra-grappe) du plan en grappes.*
+""")
+                else:
+                    st.markdown(f"""
+**Expected margin of error (per cluster)** — before the survey, the proportion to be
+observed in the field is not yet known. We therefore compute the precision of the
+estimate for an anticipated proportion **p = {stats_params['p_anticipated_pct']}%**
+(50% = worst case, maximum variance): `ME = z · √( p(1−p)/n · (N−n)/(N−1) )`,
+with finite population correction. A **red** bar means the cluster exceeds the
+target margin ({stats_params['target_margin_pct']}%) — sample more households there
+("Custom per cluster" method).
+
+**Required size (n required)** — Cochran's formula: `n₀ = z²·p(1−p)/e²`, corrected by
+`n = n₀ / (1 + (n₀−1)/N)`. Minimum size to meet the target margin in that cluster.
+
+**Standard deviation of cluster sizes** — dispersion of `n` across clusters (and its
+CV): a high std. dev./CV means very unequal cluster sample sizes (very different
+weights at analysis time).
+
+**Nearest-neighbour distances (NN)** — for each sampled point, distance to the nearest
+sampled point in the same cluster: mean ± std. dev. describe spatial coverage
+regularity (bottom-right chart). A high std. dev. = very irregular coverage
+(dense / empty areas).
+
+*\* The "overall margin" treats the whole sample as a simple random sample of the
+total: an order of magnitude only. After data collection, recompute the standard
+error with the actually observed proportion and the cluster design effect (DEFF /
+intra-cluster correlation).*
+""")
+
+            # --- Graphiques (2 × 2) sous la carte ---
+            chart_col1, chart_col2 = st.columns(2)
+            with chart_col1:
+                _lbl_me_chart = ("Marge d'erreur attendue par grappe" if lang == 'fr'
+                                 else 'Expected margin of error by cluster')
+                st.markdown(f"**{_lbl_me_chart}**")
+                st.markdown(
+                    sstats.svg_margin_of_error_chart(
+                        quality_per_cluster,
+                        target_margin_pct=float(stats_params['target_margin_pct']),
+                        confidence_pct=float(stats_params['confidence_pct']),
+                        lang=lang),
+                    unsafe_allow_html=True)
+            with chart_col2:
+                st.markdown(
+                    f"**{'Taille cible vs obtenue par grappe' if lang=='fr' else 'Target vs achieved size by cluster'}**")
+                st.markdown(
+                    sstats.svg_target_vs_sampled_chart(quality_per_cluster, lang=lang),
+                    unsafe_allow_html=True)
+
+            chart_col3, chart_col4 = st.columns(2)
+            with chart_col3:
+                _lbl_frac_chart = ("Fraction d'échantillonnage (n/N) par grappe" if lang == 'fr'
+                                   else 'Sampling fraction (n/N) by cluster')
+                st.markdown(f"**{_lbl_frac_chart}**")
+                st.markdown(
+                    sstats.svg_sampling_fraction_chart(
+                        quality_per_cluster,
+                        global_fraction_pct=float(qg.get('fraction_globale_%'))
+                        if qg.get('fraction_globale_%') is not None else None,
+                        lang=lang),
+                    unsafe_allow_html=True)
+            with chart_col4:
+                st.markdown(
+                    f"**{'Distances au plus proche voisin entre points échantillonnés' if lang=='fr' else 'Nearest-neighbour distances between sampled points'}**")
+                st.markdown(
+                    sstats.svg_nn_histogram_chart(nn_values, lang=lang),
+                    unsafe_allow_html=True)
+
+            # --- Tableau de qualité détaillé ---
+            if not quality_per_cluster.empty:
+                st.markdown(
+                    f"#### {'Indicateurs de qualité par grappe' if lang=='fr' else 'Quality indicators by cluster'}")
+                st.dataframe(quality_per_cluster, use_container_width=True, hide_index=True)
+                st.download_button(
+                    label=("📥 Télécharger les statistiques de qualité (CSV)"
+                           if lang == 'fr' else
+                           "📥 Download quality statistics (CSV)"),
+                    data=quality_per_cluster.to_csv(
+                        index=False, sep=";",
+                        decimal="," if lang == 'fr' else ".").encode("utf-8-sig"),
+                    file_name="statistiques_qualite.csv",
+                    mime="text/csv",
+                    key="dl_quality_csv",
+                )
+
                         # Outil d'Édition et de Repositionnement Manuel
             st.write("---")
             with st.expander("✍️ Outil d'Édition : Repositionnement Manuel des Points / Point Repositioning Tool", expanded=False):

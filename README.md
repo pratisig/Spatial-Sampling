@@ -90,10 +90,20 @@ C'est l'atout majeur pour l'ergonomie de planification ! Si un point sélectionn
 * **Déplacement Intuitif (2e Clic)** : Cliquez n'importe où sur l'image satellite à l'emplacement exact (le vrai toit) où vous souhaitez déplacer ce point. L'application affiche les coordonnées cliquées. Cliquez sur le bouton vert **"Déplacer le point ici"**.
 * Le point se déplace, la carte se met à jour, et **tous les fichiers d'exports (Shapefile, Excel, GPX, KML, rapports) sont réécrits sur le disque à jour en moins d'une seconde, tout en conservant votre zoom et votre cadrage de carte !**
 
-### 4. 📊 Trois Méthodes d'Allocation de la Taille d'Échantillon
+### 4. 📊 Quatre Méthodes d'Allocation de la Taille d'Échantillon
 * **Nombre fixe par village** : Exemple, 10 ménages sont sélectionnés aléatoirement dans chaque village traité.
 * **Pourcentage des bâtiments** : Sélectionne une proportion constante (ex: 5% des toits) dans chaque village.
 * **Allocation Proportionnelle d'un échantillon Global (PPS)** : Vous spécifiez une taille d'échantillon totale pour l'enquête (ex: 300 ménages), et l'outil la répartit automatiquement entre les villages au prorata de leur nombre total de bâtiments.
+* **Personnalisé par grappe / village** *(nouveau)* : Vous définissez **individuellement, pour chaque grappe**, le nombre exact de ménages à échantillonner dans un tableau éditable. Le tableau affiche pour chaque grappe le nombre de bâtiments disponibles (`N_dispo`, calculé avant le tirage) et la taille requise pour votre marge d'erreur cible (`n_requis`), pré-remplis dans la colonne `n_personnalisé` que vous pouvez ajuster librement (`0` = grappe exclue du tirage).
+
+### 4bis. 📈 Qualité Statistique de l'Échantillon (graphiques sous la carte)
+Avant le tirage, réglez dans la barre latérale la **proportion anticipée p** (50 % par défaut = cas le plus défavorable), le **niveau de confiance** (90/95/99 %) et la **marge d'erreur cible** (10 % par défaut). Après le tirage, une section dédiée **sous la carte** affiche :
+* **Marge d'erreur attendue par grappe** (graphique en barres horizontales, ligne pointillée = marge cible) : `ME = z·√( p(1−p)/n · (N−n)/(N−1) )`, avec correction pour population finie — les grappes au-dessus de la cible (barres rouges) sont signalées avec leur `n_requis` (formule de Cochran) à appliquer via la méthode personnalisée ;
+* **Taille cible vs obtenue** et **fraction d'échantillonnage (n/N)** par grappe ;
+* **Distribution des distances au plus proche voisin** entre points échantillonnés (moyenne ± écart-type) : la régularité de la couverture spatiale ;
+* **Écart-type et CV des tailles de grappes, des fractions et des poids (N/n)** : l'hétérogénéité du plan entre grappes, dans un tableau détaillé téléchargeable en CSV.
+
+> ⚠️ *Au moment du tirage, aucune variable d'enquête n'est encore mesurée : la marge d'erreur affichée est donc la précision **attendue** pour une proportion anticipée. Après la collecte, recalculez l'erreur standard avec la proportion réellement observée et l'effet de plan (DEFF) du plan en grappes.*
 
 ### 5. 🗺️ Double Carte : Prévisualisation et Résultats
 * **Carte de Prévisualisation (Avant tirage)** : Dès le chargement des fichiers d'entrée, une carte à droite affiche vos polygones officiels et tous vos bâtiments sous forme de grappes fluides. Elle est **100% passive et optimisée (aucun rechargement "Running..." intempestif)** pour vous permettre d'explorer et vérifier la validité de vos données d'entrée.
@@ -105,8 +115,9 @@ Lors de l'exécution, les fichiers sont sauvegardés **automatiquement dans votr
 * **Dossier `geojson/`** : L'échantillon au format géo-standardisé GeoJSON pour intégration dans QGIS, ArcGIS Pro ou applications web.
 * **Dossier `gpx_exports/`** : Fichiers GPX individuels nommés par village (ex: `Yoff_echantillon.gpx`). Chaque point y est rattaché avec un identifiant clair (ex: `YOFF_01`, `YOFF_02`) et sa description. **C'est le format de navigation offline idéal pour OsmAnd !**
 * **Dossier `kml_exports/`** : Fichiers KML individuels nommés par village pour une visualisation 3D interactive immédiate dans Google Earth.
-* **`coordonnees_echantillon.xlsx`** : Un classeur Excel élégant listant l'ensemble des points d'échantillonnage avec leurs coordonnées géographiques décimales WGS84, pour impression ou intégration dans des bases de données de suivi (ODK, KoboToolbox).
-* **`rapport_echantillonnage.html`** : Un rapport de synthèse au design épuré, prêt pour impression ou sauvegarde PDF, contenant l'ensemble des statistiques de réussite, de densité et de distance par grappe.
+* **`coordonnees_echantillon.xlsx`** : Un classeur Excel élégant listant l'ensemble des points d'échantillonnage avec leurs coordonnées géographiques décimales WGS84, pour impression ou intégration dans des bases de données de suivi (ODK, KoboToolbox). Une seconde feuille `Qualite_echantillon` contient les indicateurs statistiques par grappe.
+* **`statistiques_qualite.csv`** : Les indicateurs de qualité par grappe (N, n cible/obtenu, fraction, marge d'erreur attendue, n requis, distances au plus proche voisin) au format tableur.
+* **`rapport_echantillonnage.html`** : Un rapport de synthèse au design épuré, prêt pour impression ou sauvegarde PDF, contenant l'ensemble des statistiques de réussite, de densité, de distance et de qualité statistique par grappe.
 
 ---
 
@@ -141,7 +152,9 @@ Avant le départ des équipes sur le terrain, il is fortement recommandé de pro
 ├── build_exe.py                # Script de compilation automatisée de l'exécutable à l'aide de PyInstaller
 ├── Lancer_Application.bat      # Script batch Windows d'lancement universel (Auto / Portable / Standard)
 ├── requirements.txt            # Liste des dépendances géospatiales Python requises
+├── sampling_stats.py           # Statistiques de qualité d'échantillon (marge d'erreur, Cochran, écart-types, graphiques)
 ├── test_pipeline.py            # Script d'intégration de test unitaire pour la logique géospatiale
+├── test_sampling_stats.py      # Tests unitaires du module statistique (python test_sampling_stats.py)
 └── README.md                   # Documentation complète et guide d'utilisation (ce fichier)
 ```
 
