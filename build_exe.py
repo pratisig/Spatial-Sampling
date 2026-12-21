@@ -129,6 +129,7 @@ def main():
         "--add-data=app.py%s." % sep, # Inclut l'application streamlit dans le bundle
         "--add-data=assets/folium%sassets/folium" % sep,  # Assets de carte hors-ligne (Leaflet + plugins)
         "--hidden-import=offline_folium",  # module importé par app.py -> rendu carte hors-ligne
+        "--hidden-import=sampling_stats",  # module importé par app.py -> qualité statistique de l'échantillon
         "--collect-all=streamlit",
         "--collect-all=geopandas",
         "--collect-all=folium",
